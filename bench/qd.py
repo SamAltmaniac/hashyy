@@ -1,81 +1,99 @@
 #!/usr/bin/env python3
-"""Does one shared Windows file HANDLE serialize concurrent positional reads?
+"""Measure Linux positional random-read throughput across queue depths (shared fd vs per-thread fd).
 
-llama-moe-stream.cpp opens ONE handle per GGUF split with FILE_FLAG_RANDOM_ACCESS
-(no FILE_FLAG_OVERLAPPED) and has every I/O worker ReadFile through it with an
-OVERLAPPED offset. On a *synchronous* handle the I/O manager takes the file object
-lock for the duration of each read, so those workers queue behind one another no
-matter how many there are. This measures that directly:
-
-   shared  = N threads, 1 handle   (what the code does today)
-   perthr  = N threads, N handles  (the proposed fix)
+Unlike Windows synchronous `HANDLE`s (which serialize `ReadFile` on the file-object lock),
+Linux `pread(2)` is lockless on the file descriptor offset and dispatches concurrent BIOs
+to SATA AHCI NCQ (depth 32) or NVMe hardware queues. Tests both buffered (`O_RDONLY` +
+`POSIX_FADV_RANDOM`) and `O_DIRECT` (4 KiB-aligned `mmap` buffers).
 """
-import sys, os
+import argparse
+import ctypes
+import mmap
+import os
+import random
+import sys
+import threading
+import time
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _root import ROOT
-import ctypes, ctypes.wintypes as wt, os, sys, threading, time, random, argparse
+from _root import ROOT  # noqa: E402
 
-k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-GENERIC_READ=0x80000000; FILE_SHARE=0x3; OPEN_EXISTING=3
-FLAG_RANDOM=0x10000000; FLAG_NOBUF=0x20000000; FLAG_OVERLAPPED=0x40000000
-INVALID=wt.HANDLE(-1).value
+_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+_libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
+_libc.pread.restype = ctypes.c_ssize_t
 
-class OVERLAPPED(ctypes.Structure):
-    _fields_=[("Internal",ctypes.c_void_p),("InternalHigh",ctypes.c_void_p),
-              ("Offset",wt.DWORD),("OffsetHigh",wt.DWORD),("hEvent",wt.HANDLE)]
 
-k32.CreateFileW.restype=wt.HANDLE
-k32.CreateFileW.argtypes=[wt.LPCWSTR,wt.DWORD,wt.DWORD,ctypes.c_void_p,wt.DWORD,wt.DWORD,wt.HANDLE]
-k32.ReadFile.argtypes=[wt.HANDLE,ctypes.c_void_p,wt.DWORD,ctypes.POINTER(wt.DWORD),ctypes.POINTER(OVERLAPPED)]
-k32.GetOverlappedResult.argtypes=[wt.HANDLE,ctypes.POINTER(OVERLAPPED),ctypes.POINTER(wt.DWORD),wt.BOOL]
-k32.CreateEventW.restype=wt.HANDLE
+def openf(path, direct=False):
+    flags = os.O_RDONLY
+    if direct and hasattr(os, "O_DIRECT"):
+        flags |= os.O_DIRECT
+    fd = os.open(path, flags)
+    if not direct and hasattr(os, "posix_fadvise"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+        except OSError:
+            pass
+    return fd
 
-def openf(path, flags):
-    h = k32.CreateFileW(path, GENERIC_READ, FILE_SHARE, None, OPEN_EXISTING, flags, None)
-    if h == INVALID: raise ctypes.WinError(ctypes.get_last_error())
-    return h
 
-def bench(path, size, nthr, mode, seconds, flags):
-    fsz = os.path.getsize(path)
-    stop = time.time()+seconds
-    counts=[0]*nthr
+def bench(path, size, nthr, mode, seconds, direct=False):
     align = 4096
-    handles = [openf(path, flags)] if mode=="shared" else [openf(path, flags) for _ in range(nthr)]
-    def work(i):
-        h = handles[0] if mode=="shared" else handles[i]
-        buf = ctypes.create_string_buffer(size+align)
-        addr = (ctypes.addressof(buf)+align-1)//align*align
-        rnd = random.Random(1234+i)
-        got = wt.DWORD()
-        while time.time() < stop:
-            off = rnd.randrange(0, (fsz-size)//align)*align
-            ov = OVERLAPPED(); ov.Offset = off & 0xffffffff; ov.OffsetHigh = off>>32
-            if not k32.ReadFile(h, ctypes.c_void_p(addr), size, ctypes.byref(got), ctypes.byref(ov)):
-                err = ctypes.get_last_error()
-                if err != 997: raise ctypes.WinError(err)
-                k32.GetOverlappedResult(h, ctypes.byref(ov), ctypes.byref(got), True)
-            counts[i]+=1
-    t0=time.time()
-    ts=[threading.Thread(target=work,args=(i,)) for i in range(nthr)]
-    for t in ts: t.start()
-    for t in ts: t.join()
-    dt=time.time()-t0
-    n=sum(counts)
-    for h in handles: k32.CloseHandle(wt.HANDLE(h))
-    return n*size/dt/1e9, n/dt
+    size = ((size + align - 1) // align) * align
+    fsz = os.path.getsize(path)
+    if fsz <= size + align:
+        raise ValueError(f"file {path} ({fsz} B) smaller than read block ({size} B)")
+    max_blocks = (fsz - size) // align
+    stop = time.monotonic() + seconds
+    counts = [0] * nthr
+    fds = [openf(path, direct)] if mode == "shared" else [openf(path, direct) for _ in range(nthr)]
 
-if __name__=="__main__":
-    ap=argparse.ArgumentParser()
-    ap.add_argument("--path", default=os.path.join(ROOT, "models", "flashnext", "Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00003.gguf"))
-    ap.add_argument("--secs", type=float, default=4.0)
-    a=ap.parse_args()
-    print("file: %s (%.1f GiB)" % (os.path.basename(a.path), os.path.getsize(a.path)/2**30))
-    for label, flags in (("NOBUF ", FLAG_NOBUF|FLAG_RANDOM), ("buffrd", FLAG_RANDOM)):
-        print("\n%s  size      shared-handle        per-thread-handles" % label)
+    def work(i):
+        fd = fds[0] if mode == "shared" else fds[i]
+        mm = mmap.mmap(-1, size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        buf_addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+        rnd = random.Random(1234 + i)
+        try:
+            while time.monotonic() < stop:
+                off = rnd.randrange(0, max_blocks) * align
+                rc = _libc.pread(fd, ctypes.c_void_p(buf_addr), size, off)
+                if rc < 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+                counts[i] += 1
+        finally:
+            mm.close()
+
+    t0 = time.monotonic()
+    ts = [threading.Thread(target=work, args=(i,)) for i in range(nthr)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    dt = time.monotonic() - t0
+    for fd in fds:
+        os.close(fd)
+    n = sum(counts)
+    return n * size / dt / 1e9, n / dt
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--path",
+        default=os.path.join(ROOT, "models", "flashnext", "Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00003.gguf"),
+    )
+    ap.add_argument("--secs", type=float, default=3.0)
+    a = ap.parse_args()
+    print("file: %s (%.2f GiB)" % (os.path.basename(a.path), os.path.getsize(a.path) / (1 << 30)))
+    for label, direct in (("DIRECT", True), ("buffrd", False)):
+        print("\n%s  size      shared-fd / per-thread-fd" % label)
         for size in (458752, 917504):
-            row=["  %s %4dKiB " % (label, size//1024)]
-            for nthr in (1,4,6,12):
-                gs,ops = bench(a.path, size, nthr, "shared", a.secs, flags)
-                gp,opp = bench(a.path, size, nthr, "perthr", a.secs, flags)
-                row.append("t%-2d %.2f / %.2f GB/s " % (nthr, gs, gp))
+            row = ["  %s %4dKiB " % (label, size // 1024)]
+            for nthr in (1, 4, 6, 12):
+                try:
+                    gs, _ = bench(a.path, size, nthr, "shared", a.secs, direct)
+                    gp, _ = bench(a.path, size, nthr, "perthr", a.secs, direct)
+                    row.append("t%-2d %.2f / %.2f GB/s " % (nthr, gs, gp))
+                except OSError as e:
+                    row.append("t%-2d n/a (%s) " % (nthr, e.strerror))
             print(" ".join(row))

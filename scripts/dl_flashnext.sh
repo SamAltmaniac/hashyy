@@ -1,6 +1,6 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 ROOT="${MOE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-set -u
 D="$ROOT/models/flashnext"
 mkdir -p "$D"; cd "$D"
 B="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main"
@@ -14,6 +14,6 @@ for f in "${F[@]}"; do
   out="$(basename "$f")"
   echo "[$(date +%H:%M:%S)] -> $out"
   curl -L -C - --retry 8 --retry-delay 5 -sS -o "$out" "$B/$f" || echo "FAILED $out"
-  ls -l --block-size=M "$out" 2>/dev/null | awk '{print "    got",$5}'
+  ls -lh "$out" 2>/dev/null | awk '{print "    got",$5}'
 done
-echo "[$(date +%H:%M:%S)] ALL DONE"; df -h /c | tail -1
+echo "[$(date +%H:%M:%S)] ALL DONE"; df -h "$D" | tail -1

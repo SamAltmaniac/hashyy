@@ -17,9 +17,17 @@ llama/
 # so this repo does not vendor a 1.3 GB clone of someone else's project.
 src/
 
-# Build output
+# Build output (CMake/Ninja + Nix flake result symlinks)
+result
+result-*
 **/build-ms/
 **/build-mc/
+*.o
+*.so
+*.so.*
+*.a
+__pycache__/
+*.pyc
 *.obj
 *.exe
 *.dll
@@ -45,10 +53,12 @@ bench/diskprobe_out.txt
 bench/qual_*.txt
 
 # Local scratch
+scratchpad/pinmap
+scratchpad/h2d
 scratchpad/*.exe
 scratchpad/*.exp
 scratchpad/*.lib
 
 # Derived from YOUR model files (268 KB of absolute paths). Regenerate with:
-#   python bench/gguf_map.py
+#   python3 bench/gguf_map.py
 bench/gguf_map.json

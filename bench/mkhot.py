@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""Build the page-locked hot-expert file.
+"""Build the sequential page-locked hot-expert file (`experts.hot` + `experts.hot.idx`).
 
-Every L1 miss served by the OS page cache costs three passes over DRAM: the cache manager's
-memcpy into pinned staging, and then the DMA reading those bytes back out. A file mapping
-opened READ-WRITE can be handed to cudaHostRegister on this box (the read-only registration
-that ggml normally asks for is unsupported under WDDM), and the GPU can then DMA straight out
-of it - one pass, no copy, and the pages are locked so they can never fall back to disk.
+Every L1 miss served through staging costs two DRAM copies (page cache -> pinned buffer -> PCIe DMA).
+On Linux / NixOS, `llama-moe-stream` opens `experts.hot` read-only (`O_RDONLY` + `MAP_SHARED`),
+backs it with 2 MiB Transparent Huge Pages (`MADV_HUGEPAGE`), locks it via
+`cudaHostRegisterPortable | cudaHostRegisterReadOnly`, and issues async stream DMA directly out
+of the mapping with 0 worker threads — 1 pass over DRAM, zero staging memcpy, zero disk fallback.
 
-This writes the top N GiB of experts, ranked by the undecayed counts in a v2 heat file, into
-one contiguous file plus an index that llama-moe-stream mmaps and locks at startup.
+Writes the top `<gib>` GiB of experts (ranked by undecayed counts in a v2 heat file, skipping
+the top `<skip>` per layer already held in VRAM L1) into one 4 KiB-aligned sequential file.
 
-usage: mkhot.py <heat> <out> <gib> [gguf-glob]
-The index is keyed on the slab's own source location (split index + byte offset in that
-split), not on (layer, weight position). The streaming layer registers a layer's weights in
-whatever order the model builder creates them - qwen4exp creates ffn_down_exps BEFORE
-gate/up - so anything positional silently delivers the wrong tensor, which runs at full
-speed and emits "!!!!".
+usage:
+    python3 bench/mkhot.py <heat> <out> <gib> [skip=79]
+
+On headless 12 GB RTX 5070 + 32 GB RAM (`MOE_CACHE=7.2G` -> ~79 slots/layer):
+    python3 bench/mkhot.py kvcache/expert.heat models/flashnext/experts.hot 19 79
 
 index format (text):
     moe_hot 2 <n_entries>
@@ -42,8 +41,9 @@ def load_heat(path):
 def main():
     heat = sys.argv[1]; out = sys.argv[2]; gib = float(sys.argv[3])
     # Experts the VRAM cache holds anyway are wasted space here: the hot file is the tier
-    # BEHIND L1, so skip the top `skip` of every layer's ranking (= --moe-stream-cache slots).
-    skip = int(sys.argv[4]) if len(sys.argv) > 4 else 67
+    # BEHIND L1, so skip the top `skip` of every layer's ranking (= --moe-stream-cache slots;
+    # 79 slots/layer corresponds to 7.2G on Qwen3.8-Flash-Next UD-IQ3_XXS, 67 slots to 6G).
+    skip = int(sys.argv[4]) if len(sys.argv) > 4 else 79
     mapjson = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gguf_map.json")
     if not os.path.exists(mapjson):
         # derived from the local GGUFs, so it is not in git - just rebuild it
