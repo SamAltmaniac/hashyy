@@ -1,6 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 ROOT="${MOE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-D="$ROOT/models/flashnext"; mkdir -p "$D"; cd "$D" || exit 1
+D="$ROOT/models/flashnext"; mkdir -p "$D"; cd "$D"
 B="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main"
 F=("UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf"
    "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00003.gguf"
@@ -13,4 +14,4 @@ for f in "${F[@]}"; do
   echo "[$(date +%H:%M:%S)] done $out -> $(stat -c%s "$out" 2>/dev/null) bytes"
 done
 echo "[$(date +%H:%M:%S)] ALL DONE"
-ls -l --block-size=M; df -h /c | tail -1
+ls -lh *.gguf; df -h "$D" | tail -1
